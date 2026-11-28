@@ -64,6 +64,9 @@ const SQL_1_INIT: &str = include_str!("../sql/init.sql");
 /// credential REFERENCE, so an `agent_turn` step can run under the caller's
 /// authority.
 const SQL_2_AGENT_TURN: &str = include_str!("../sql/agent_turn.sql");
+/// Corrects migration 2's column name to the one `WorkflowRecord` reads.
+/// A new version rather than an edit, because the runner skips recorded ones.
+const SQL_3_AGENT_TURN_RENAME: &str = include_str!("../sql/agent_turn_rename.sql");
 
 /// Serialize the utoipa OpenAPI spec (used for the `all` and `openapi` sections).
 
@@ -172,6 +175,11 @@ pub fn print(section: Option<String>) -> anyhow::Result<()> {
                 version: 2,
                 name: "agent_turn",
                 sql: SQL_2_AGENT_TURN,
+            },
+            SqlMigration {
+                version: 3,
+                name: "agent_turn_rename",
+                sql: SQL_3_AGENT_TURN_RENAME,
             },
         ],
         pg_roles: PG_ROLES,
