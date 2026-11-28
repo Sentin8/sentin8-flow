@@ -13,6 +13,7 @@
 //!
 //! Pattern: bind an ephemeral port, serve one request, assert on what arrived.
 
+use sentin8_flow_server::steps_generic::StepOutcome;
 use std::sync::{Arc, Mutex};
 
 /// Spawn a one-shot HTTP server that records the request and replies with
@@ -401,4 +402,198 @@ async fn a_failed_conversation_create_stops_before_the_turn() {
         "no turn should be attempted without a conversation"
     );
     assert!(err.contains("not found"), "reason must survive: {err}");
+}
+
+// ── The full step, end to end ────────────────────────────────────────────
+
+/// Drive `execute_agent_turn` against mock auth + AI servers.
+async fn run_step(
+    auth_reply: (u16, &'static str),
+    ai_replies: Vec<(u16, &'static str)>,
+) -> (
+    sentin8_flow_server::steps_generic::StepOutcome,
+    Arc<Mutex<Vec<String>>>,
+) {
+    sentin8::tls::crypto::sentin8_pq_provider()
+        .install_default()
+        .ok();
+    let (auth_base, _auth_seen, auth_handle) = one_shot(auth_reply.0, auth_reply.1).await;
+    let (ai_base, ai_seen, ai_handle) = sequence(ai_replies).await;
+
+    let mut sc = step_ctx();
+    sc.current_step = "research".into();
+    sc.input = serde_json::json!("the input");
+
+    let cfg = serde_json::json!({ "agent_name": "researcher" });
+    let outcome = sentin8_flow_server::steps_agent::execute_agent_turn(
+        &sc,
+        Some(&cfg),
+        Some("caller-token"),
+        Some("user-1"),
+        &ai_base,
+        &auth_base,
+    )
+    .await;
+    auth_handle.await.ok();
+    ai_handle.await.ok();
+    (outcome, ai_seen)
+}
+
+fn step_ctx() -> sentin8_flow_server::types::StepContext {
+    sentin8_flow_server::types::StepContext {
+        workflow_id: uuid::Uuid::nil(),
+        env_id: uuid::Uuid::nil(),
+        domain: "sentin8".into(),
+        logic_id: "l".into(),
+        state: sentin8_flow_sdk::contracts::WorkflowState::Processing,
+        current_step: "s".into(),
+        step_results: Vec::new(),
+        input: serde_json::json!({}),
+        output: serde_json::Value::Null,
+        parameters: std::collections::HashMap::new(),
+        user_data: serde_json::Value::Null,
+        step_index: 0,
+        correlation_id: None,
+    }
+}
+
+#[tokio::test]
+async fn a_completed_sub_agent_turn_advances_with_the_message() {
+    let (outcome, seen) = run_step(
+        (200, r#"{"access_token":"delegated","token_type":"Bearer","expires_in":300}"#),
+        vec![
+            (200, "{\"id\":\"11111111-1111-1111-1111-111111111111\"}"),
+            (
+                200,
+                r#"{"stop_reason":"completed","assistant_message":{"role":"assistant","content":"the answer"}}"#,
+            ),
+        ],
+    )
+    .await;
+
+    match outcome {
+        StepOutcome::Proceed(r) => {
+            assert_eq!(r.status, "success", "err: {:?}", r.error);
+            let out = r.output.expect("the message is the step output");
+            assert_eq!(out["content"], "the answer");
+        }
+        _ => panic!("a completed turn must advance the workflow"),
+    }
+    assert_eq!(seen.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn an_approval_pause_makes_the_workflow_wait() {
+    // The whole reason to compose rather than nest loops: the sub-agent's
+    // pause becomes a resumable workflow wait, not a lost turn.
+    let (outcome, _seen) = run_step(
+        (200, r#"{"access_token":"delegated","token_type":"Bearer"}"#),
+        vec![
+            (200, "{\"id\":\"22222222-2222-2222-2222-222222222222\"}"),
+            (
+                200,
+                r#"{"stop_reason":"awaiting_approval","approval_id":"a1"}"#,
+            ),
+        ],
+    )
+    .await;
+
+    match outcome {
+        StepOutcome::Waiting(r, _) => assert_eq!(r.status, "waiting"),
+        StepOutcome::Proceed(r) => panic!(
+            "an approval pause must wait, not advance/fail: status={} err={:?}",
+            r.status, r.error
+        ),
+    }
+}
+
+#[tokio::test]
+async fn a_guard_tripped_sub_agent_turn_fails_the_step() {
+    let (outcome, _seen) = run_step(
+        (200, r#"{"access_token":"delegated","token_type":"Bearer"}"#),
+        vec![
+            (200, "{\"id\":\"33333333-3333-3333-3333-333333333333\"}"),
+            (200, r#"{"stop_reason":"max_turns"}"#),
+        ],
+    )
+    .await;
+
+    match outcome {
+        StepOutcome::Proceed(r) => {
+            assert_eq!(r.status, "failed");
+            let e = r.error.unwrap_or_default();
+            assert!(
+                e.contains("iteration cap"),
+                "the reason must explain the cap: {e}"
+            );
+        }
+        _ => panic!("a guard-tripped run must fail, not wait or advance"),
+    }
+}
+
+#[tokio::test]
+async fn a_failed_exchange_stops_the_step_before_any_ai_call() {
+    let (outcome, seen) = run_step(
+        (
+            401,
+            r#"{"error":"invalid_grant","error_description":"expired"}"#,
+        ),
+        vec![],
+    )
+    .await;
+
+    match outcome {
+        StepOutcome::Proceed(r) => assert_eq!(r.status, "failed"),
+        _ => panic!("a failed exchange must fail the step"),
+    }
+    assert_eq!(
+        seen.lock().unwrap().len(),
+        0,
+        "no AI call may happen without a delegated token"
+    );
+}
+
+#[tokio::test]
+async fn the_step_prefers_the_configured_scope_over_the_default() {
+    sentin8::tls::crypto::sentin8_pq_provider()
+        .install_default()
+        .ok();
+    let (auth_base, auth_seen, auth_handle) =
+        one_shot(200, r#"{"access_token":"delegated","token_type":"Bearer"}"#).await;
+    let (ai_base, _ai_seen, ai_handle) = sequence(vec![
+        (200, "{\"id\":\"44444444-4444-4444-4444-444444444444\"}"),
+        (
+            200,
+            r#"{"stop_reason":"completed","assistant_message":{"content":"ok"}}"#,
+        ),
+    ])
+    .await;
+
+    let mut sc = step_ctx();
+    sc.current_step = "research".into();
+    let cfg = serde_json::json!({
+        "agent_name": "researcher",
+        "scope": "sentin8:ai:custom:scope",
+    });
+    let _ = sentin8_flow_server::steps_agent::execute_agent_turn(
+        &sc,
+        Some(&cfg),
+        Some("caller-token"),
+        Some("user-1"),
+        &ai_base,
+        &auth_base,
+    )
+    .await;
+    auth_handle.await.ok();
+    ai_handle.await.ok();
+
+    let req = auth_seen
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("exchange happened");
+    assert!(
+        req.contains("sentin8%3Aai%3Acustom%3Ascope") || req.contains("sentin8:ai:custom:scope"),
+        "the configured scope must reach the exchange: {req}"
+    );
 }

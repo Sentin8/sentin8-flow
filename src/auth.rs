@@ -124,3 +124,109 @@ pub async fn verify_cert_or_token(
         }),
     })
 }
+
+#[cfg(test)]
+mod tests {
+    //! Pins the authentication gates. The certificate path is the one every
+    //! lifecycle verb rides, so its refusal branches matter more than its
+    //! happy path: a header that is trusted without a registry lookup would
+    //! let any caller claim any workload.
+
+    use super::*;
+
+    /// A config with only the one variable `from_env` insists on.
+    ///
+    /// The PQ provider must be installed first: building the auth client
+    /// constructs a reqwest client, which panics without one.
+    fn config() -> FlowConfig {
+        use std::sync::Once;
+        static ONCE: Once = Once::new();
+        ONCE.call_once(|| {
+            let _ = sentin8::tls::crypto::sentin8_pq_provider().install_default();
+        });
+        std::env::set_var("SENTIN8_FLOW_PORT", "9099");
+        FlowConfig::from_env()
+    }
+
+    fn with_cert_subject(subject: &str) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        h.insert(
+            "x-sentin8-client-cert-subject",
+            subject.parse().expect("valid header"),
+        );
+        h
+    }
+
+    #[tokio::test]
+    async fn a_certificate_subject_that_is_not_a_workload_is_refused() {
+        // The TLS layer only injects this after CA-verifying the certificate,
+        // but the CN still has to BE a workload identity. Accepting a bare CN
+        // would let a certificate for any name through.
+        let registry = sentin8::auth::workload_registry::WorkloadMap::boot_load_empty("test");
+        let err = verify_cert_or_token(&registry, &config(), &with_cert_subject("someone"))
+            .await
+            .expect_err("a non-workload CN must be refused");
+        assert_eq!(err.0, StatusCode::UNAUTHORIZED);
+        assert!(
+            err.1.contains("not a platform workload"),
+            "reason: {}",
+            err.1
+        );
+    }
+
+    #[tokio::test]
+    async fn an_empty_workload_suffix_is_refused() {
+        // `m2m-` with nothing after it must not resolve to the empty workload.
+        let registry = sentin8::auth::workload_registry::WorkloadMap::boot_load_empty("test");
+        let err = verify_cert_or_token(&registry, &config(), &with_cert_subject("m2m-"))
+            .await
+            .expect_err("an empty workload name must be refused");
+        assert_eq!(err.0, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn an_unenrolled_workload_is_refused() {
+        // The registry map IS the authorization record. A certificate that
+        // verifies at the TLS layer but has no record must still be refused -
+        // this is the gate that makes "enrolled" mean something.
+        let registry = sentin8::auth::workload_registry::WorkloadMap::boot_load_empty("test");
+        let err = verify_cert_or_token(
+            &registry,
+            &config(),
+            &with_cert_subject("m2m-not-in-the-map"),
+        )
+        .await
+        .expect_err("an unenrolled workload must be refused");
+        assert_eq!(err.0, StatusCode::UNAUTHORIZED);
+        assert!(err.1.contains("not enrolled"), "reason: {}", err.1);
+    }
+
+    #[tokio::test]
+    async fn no_certificate_and_no_bearer_is_unauthorized() {
+        // Falls through to the bearer path, which finds nothing to read.
+        let registry = sentin8::auth::workload_registry::WorkloadMap::boot_load_empty("test");
+        let err = verify_cert_or_token(&registry, &config(), &HeaderMap::new())
+            .await
+            .expect_err("no identity at all must be refused");
+        assert_eq!(err.0, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn require_token_refuses_a_missing_header() {
+        let err = require_token(&config(), &HeaderMap::new())
+            .await
+            .expect_err("a missing token must be refused");
+        assert_eq!(err.0, StatusCode::UNAUTHORIZED);
+        assert!(err.1.to_lowercase().contains("authorization"));
+    }
+
+    #[tokio::test]
+    async fn require_any_scope_refuses_a_missing_token_before_checking_scopes() {
+        // Order matters: refusing on scope first would imply a caller could
+        // reach the scope check without authenticating.
+        let err = require_any_scope(&config(), &HeaderMap::new(), &["sentin8:flow:read"])
+            .await
+            .expect_err("a missing token must be refused");
+        assert_eq!(err.0, StatusCode::UNAUTHORIZED);
+    }
+}

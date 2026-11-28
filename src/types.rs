@@ -391,3 +391,126 @@ pub struct ProxyBackResponse {
     /// The next step.
     pub next_step: Option<String>,
 }
+
+#[cfg(test)]
+mod tests {
+    //! Pins the RFW form tolerance: admin forms send complex fields as JSON
+    //! STRINGS, API clients send them as objects. Both must work on the same
+    //! request type, or the admin UI silently posts defaults.
+
+    use super::*;
+
+    #[test]
+    fn create_workflow_accepts_logic_as_an_object() {
+        let json = serde_json::json!({
+            "domain": "sentin8",
+            "logic": { "logic_id": "l", "version": 1, "steps": [] },
+            "input": { "a": 1 },
+            "callback_config": {},
+        });
+        let req: CreateWorkflowRequest = serde_json::from_value(json).expect("object form");
+        assert_eq!(req.logic.logic_id, "l");
+        assert_eq!(req.input["a"], 1);
+    }
+
+    #[test]
+    fn create_workflow_accepts_logic_as_a_json_string() {
+        // The RFW admin form path. Dropping this would break every admin UI
+        // submission while the API path kept working.
+        let inner = serde_json::json!({ "logic_id": "l2", "version": 1, "steps": [] }).to_string();
+        let json = serde_json::json!({
+            "domain": "sentin8",
+            "logic": inner,
+            "input": "{\"b\":2}",
+            "callback_config": {},
+        });
+        let req: CreateWorkflowRequest = serde_json::from_value(json).expect("string form");
+        assert_eq!(req.logic.logic_id, "l2");
+        assert_eq!(req.input["b"], 2);
+    }
+
+    #[test]
+    fn an_empty_string_input_becomes_null() {
+        // The form posts empty text for an unused field; Null is the honest
+        // value, and a step reading it must not see the string "".
+        let json = serde_json::json!({
+            "domain": "d",
+            "logic": { "logic_id": "l", "version": 1, "steps": [] },
+            "input": "",
+            "callback_config": {},
+        });
+        let req: CreateWorkflowRequest = serde_json::from_value(json).unwrap();
+        assert_eq!(req.input, serde_json::Value::Null);
+    }
+
+    #[test]
+    fn an_empty_callback_config_string_becomes_the_default() {
+        let json = serde_json::json!({
+            "domain": "d",
+            "logic": { "logic_id": "l", "version": 1, "steps": [] },
+            "input": {},
+            "callback_config": "",
+        });
+        let req: CreateWorkflowRequest = serde_json::from_value(json).unwrap();
+        assert!(req.callback_config.base_url.is_empty());
+        assert!(req.callback_config.host_functions.is_empty());
+    }
+
+    #[test]
+    fn a_malformed_json_string_is_an_error_not_a_default() {
+        // Silently defaulting would run the workflow against the wrong config.
+        let json = serde_json::json!({
+            "domain": "d",
+            "logic": "{not json",
+            "input": {},
+            "callback_config": {},
+        });
+        assert!(serde_json::from_value::<CreateWorkflowRequest>(json).is_err());
+    }
+
+    #[test]
+    fn step_result_constructors_set_the_expected_status() {
+        let ok = StepResult::success("s", "k", "t0", "t1");
+        assert_eq!(ok.status, "success");
+        assert!(ok.error.is_none());
+
+        let bad = StepResult::failure("s", "k", "t0", "t1", "why");
+        assert_eq!(bad.status, "failed");
+        assert_eq!(bad.error.as_deref(), Some("why"));
+
+        let wait = StepResult::waiting("s", "k", "t0", "t1");
+        assert_eq!(wait.status, "waiting");
+    }
+
+    #[test]
+    fn workflow_record_omits_absent_optionals_on_the_wire() {
+        // A serialized record with `"output": null` forces clients to
+        // distinguish absent from null for no benefit.
+        let record = WorkflowRecord {
+            id: uuid::Uuid::nil(),
+            env_id: uuid::Uuid::nil(),
+            domain: "d".into(),
+            logic_id: "l".into(),
+            logic: LogicVersion::default(),
+            state: WorkflowState::Pending,
+            correlation_id: None,
+            input: serde_json::json!({}),
+            output: None,
+            current_step: None,
+            step_results: vec![],
+            error_message: None,
+            scheduled_at: None,
+            callback_config: CallbackConfig::default(),
+            caller_sub: None,
+            caller_credential: None,
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+            completed_at: None,
+        };
+        let v = serde_json::to_value(&record).unwrap();
+        assert_eq!(v["state"], "pending");
+        // caller fields travel only when set, keeping an absent caller
+        // distinguishable from an empty one.
+        assert!(v.get("caller_sub").map(|x| x.is_null()).unwrap_or(true));
+    }
+}

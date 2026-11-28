@@ -177,34 +177,19 @@ impl Engine {
                         output = Some(out.clone());
                     }
                     if result.status == "failed" {
-                        let on_error = step.on_error.as_deref().unwrap_or("fail");
-                        match on_error {
-                            "continue" => {
+                        match route_error(step, &result, &logic.steps) {
+                            ErrorRoute::Continue => {
                                 // proceed to next step
                                 i += 1;
                             }
-                            "fail" => {
-                                error_msg = result.error.clone();
+                            ErrorRoute::Fail { reason } => {
+                                error_msg = reason;
                                 final_state = WorkflowState::Failed;
                                 current_step = Some(step.name.clone());
                                 break;
                             }
-                            branch if branch.starts_with("branch:") => {
-                                let target = branch.trim_start_matches("branch:");
-                                if logic.steps.iter().any(|s| s.name == target) {
-                                    jump_to = Some(target.to_string());
-                                } else {
-                                    error_msg = Some(format!("branch target not found: {target}"));
-                                    final_state = WorkflowState::Failed;
-                                }
-                                if final_state == WorkflowState::Failed {
-                                    break;
-                                }
-                            }
-                            _ => {
-                                error_msg = result.error.clone();
-                                final_state = WorkflowState::Failed;
-                                break;
+                            ErrorRoute::Branch { target } => {
+                                jump_to = Some(target);
                             }
                         }
                     } else {
@@ -313,6 +298,56 @@ impl Engine {
     }
 }
 
+/// What to do when a step reported a failure.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ErrorRoute {
+    /// Carry on with the next step (the failure is tolerated).
+    Continue,
+    /// Fail the workflow with this message.
+    Fail {
+        /// The reason surfaced to the operator.
+        reason: Option<String>,
+    },
+    /// Jump to another step.
+    Branch {
+        /// The target step name, already verified to exist.
+        target: String,
+    },
+}
+
+/// Decide the workflow's response to a failed step from its `on_error` policy.
+///
+/// Extracted from the loop so the routing table can be tested directly: these
+/// four branches decide whether a failure is tolerated, fatal, or redirected,
+/// and a mistake here is a workflow that continues past a real error.
+pub fn route_error(step: &StepDef, result: &StepResult, steps: &[StepDef]) -> ErrorRoute {
+    match step.on_error.as_deref().unwrap_or("fail") {
+        "continue" => ErrorRoute::Continue,
+        "fail" => ErrorRoute::Fail {
+            reason: result.error.clone(),
+        },
+        other if other.starts_with("branch:") => {
+            let target = other.trim_start_matches("branch:");
+            if steps.iter().any(|s| s.name == target) {
+                ErrorRoute::Branch {
+                    target: target.to_string(),
+                }
+            } else {
+                // A missing branch target is a configuration defect: fail
+                // loudly rather than continuing as if the error were handled.
+                ErrorRoute::Fail {
+                    reason: Some(format!("branch target not found: {target}")),
+                }
+            }
+        }
+        // An unrecognised policy fails closed. Defaulting to `continue` would
+        // swallow the error on a typo.
+        _ => ErrorRoute::Fail {
+            reason: result.error.clone(),
+        },
+    }
+}
+
 fn determine_next(step: &StepDef, result: &StepResult) -> Option<String> {
     if let Some(ns) = &result.next_step {
         return Some(ns.clone());
@@ -326,7 +361,7 @@ mod tests {
     //! here silently runs the wrong branch, and the symptom (a workflow that
     //! "completed" without doing the work) is far from the cause.
 
-    use super::determine_next;
+    use super::{determine_next, route_error, ErrorRoute};
     use crate::types::{StepDef, StepResult};
 
     fn step(name: &str, next: Option<&str>) -> StepDef {
@@ -343,6 +378,94 @@ mod tests {
         let mut r = StepResult::success("s", "BasicStep", "t0", "t1");
         r.next_step = next.map(str::to_string);
         r
+    }
+
+    fn failed_step(name: &str, on_error: Option<&str>) -> StepDef {
+        let mut st = step(name, None);
+        st.on_error = on_error.map(str::to_string);
+        st
+    }
+
+    fn failure(reason: &str) -> StepResult {
+        StepResult::failure("s", "BasicStep", "t0", "t1", reason)
+    }
+
+    #[test]
+    fn the_default_policy_fails_the_workflow() {
+        // No `on_error` is the common case and must be the safe one: a step
+        // that fails without an explicit policy stops the workflow.
+        let st = failed_step("a", None);
+        let steps = vec![st.clone()];
+        match route_error(&st, &failure("boom"), &steps) {
+            ErrorRoute::Fail { reason } => assert_eq!(reason.as_deref(), Some("boom")),
+            other => panic!("default must fail, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn continue_tolerates_the_failure() {
+        let st = failed_step("a", Some("continue"));
+        let steps = vec![st.clone()];
+        assert_eq!(
+            route_error(&st, &failure("boom"), &steps),
+            ErrorRoute::Continue
+        );
+    }
+
+    #[test]
+    fn an_explicit_fail_carries_the_reason() {
+        let st = failed_step("a", Some("fail"));
+        let steps = vec![st.clone()];
+        match route_error(&st, &failure("insufficient funds"), &steps) {
+            ErrorRoute::Fail { reason } => {
+                assert_eq!(reason.as_deref(), Some("insufficient funds"))
+            }
+            other => panic!("expected fail, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_branch_policy_jumps_to_a_declared_step() {
+        let st = failed_step("a", Some("branch:compensate"));
+        let steps = vec![st.clone(), step("compensate", None)];
+        assert_eq!(
+            route_error(&st, &failure("boom"), &steps),
+            ErrorRoute::Branch {
+                target: "compensate".into()
+            }
+        );
+    }
+
+    #[test]
+    fn a_branch_to_a_missing_step_fails_loudly() {
+        // Silently continuing would run the workflow with its compensation
+        // skipped - the worst possible outcome for a payment saga.
+        let st = failed_step("a", Some("branch:nonexistent"));
+        let steps = vec![st.clone()];
+        match route_error(&st, &failure("boom"), &steps) {
+            ErrorRoute::Fail { reason } => {
+                let r = reason.unwrap_or_default();
+                assert!(r.contains("branch target not found"), "got: {r}");
+                assert!(r.contains("nonexistent"), "must name the target: {r}");
+            }
+            other => panic!("a bad branch target must fail, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_unrecognised_policy_fails_closed() {
+        // A typo like "contine" must not be treated as continue.
+        for policy in ["contine", "", "CONTINUE", "retry"] {
+            let st = failed_step("a", Some(policy));
+            let steps = vec![st.clone()];
+            assert!(
+                matches!(
+                    route_error(&st, &failure("boom"), &steps),
+                    ErrorRoute::Fail { .. }
+                ),
+                "{policy:?} must fail closed"
+            );
+        }
     }
 
     #[test]

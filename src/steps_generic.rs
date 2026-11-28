@@ -536,6 +536,24 @@ pub fn state_waiting() -> WorkflowState {
 mod tests {
     use super::*;
 
+    fn ctx(name: &str) -> crate::types::StepContext {
+        crate::types::StepContext {
+            workflow_id: uuid::Uuid::nil(),
+            env_id: uuid::Uuid::nil(),
+            domain: "sentin8".into(),
+            logic_id: "l".into(),
+            state: WorkflowState::Processing,
+            current_step: name.into(),
+            step_results: Vec::new(),
+            input: serde_json::json!({"task": "t"}),
+            output: serde_json::Value::Null,
+            parameters: std::collections::HashMap::new(),
+            user_data: serde_json::Value::Null,
+            step_index: 0,
+            correlation_id: None,
+        }
+    }
+
     #[test]
     fn generic_step_classifier_covers_builtins() {
         assert!(is_generic("HTTPStep"));
@@ -543,5 +561,157 @@ mod tests {
         assert!(is_generic("WaitStep"));
         assert!(!is_generic("PeriodCalculationStep"));
         assert!(!is_generic("UnknownStep"));
+    }
+
+    #[test]
+    fn the_classifier_admits_every_builtin_and_nothing_else() {
+        // Exhaustive over the declared set: a new built-in added to
+        // `execute_generic` but not to `is_generic` would silently fall
+        // through to the domain proxy-back path and 404.
+        for kind in [
+            "BasicStep",
+            "HTTPStep",
+            "HTTPAsyncStep",
+            "ManualDecisionStep",
+            "ScheduleInstructionStep",
+            "WaitStep",
+            "InitiateInstructionStep",
+            "SequenceStep",
+        ] {
+            assert!(is_generic(kind), "{kind} must be generic");
+        }
+        for kind in ["", "agent_turn", "BASICSTEP", "Basic"] {
+            assert!(!is_generic(kind), "{kind} must not be generic");
+        }
+    }
+
+    #[test]
+    fn state_waiting_is_the_waiting_state() {
+        assert_eq!(state_waiting(), WorkflowState::Waiting);
+    }
+
+    #[tokio::test]
+    async fn an_unknown_generic_kind_fails_rather_than_succeeding_silently() {
+        // A typo in a step kind must surface, not become a no-op that lets the
+        // workflow continue as if work had happened.
+        let out = execute_generic(
+            &ctx("s"),
+            "NotAStep",
+            None,
+            &lazy_pool(),
+            &None,
+            &callback(),
+        )
+        .await;
+        match out {
+            StepOutcome::Proceed(r) => {
+                assert_eq!(r.status, "failed");
+                assert!(r.error.unwrap_or_default().contains("unknown"));
+            }
+            _ => panic!("an unknown kind must be a failure"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_manual_decision_waits() {
+        match execute_manual_decision(&ctx("approve")).await {
+            StepOutcome::Waiting(r, sched) => {
+                assert_eq!(r.status, "waiting");
+                assert!(sched.is_none(), "a manual decision has no deadline");
+            }
+            _ => panic!("a manual decision must park the workflow"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_wait_step_computes_a_deadline_from_delay_seconds() {
+        let cfg = serde_json::json!({ "delay_seconds": 60 });
+        match execute_wait(&ctx("w"), Some(&cfg)).await {
+            StepOutcome::Waiting(_, Some(at)) => {
+                let delta = at - chrono::Utc::now();
+                assert!(
+                    delta.num_seconds() > 50 && delta.num_seconds() <= 60,
+                    "deadline should be ~60s out, got {delta}"
+                );
+            }
+            _ => panic!("delay_seconds must schedule a deadline"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_wait_step_accepts_an_absolute_deadline() {
+        let at = chrono::Utc::now() + chrono::Duration::hours(2);
+        let cfg = serde_json::json!({ "wait_until": at.to_rfc3339() });
+        match execute_wait(&ctx("w"), Some(&cfg)).await {
+            StepOutcome::Waiting(_, Some(got)) => {
+                assert!(
+                    (got - at).num_seconds().abs() <= 1,
+                    "the absolute deadline must be preserved"
+                );
+            }
+            _ => panic!("wait_until must schedule a deadline"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_wait_step_without_a_deadline_fails_rather_than_parking_forever() {
+        // Parking undated would leave the workflow unresumable; the engine
+        // needs a target to schedule.
+        for cfg in [None, Some(serde_json::json!({}))] {
+            match execute_wait(&ctx("w"), cfg.as_ref()).await {
+                StepOutcome::Proceed(r) => {
+                    assert_eq!(r.status, "failed");
+                    assert!(r.error.unwrap_or_default().contains("missing config"));
+                }
+                _ => panic!("an undated wait must fail"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_wait_step_rejects_an_unparseable_deadline() {
+        let cfg = serde_json::json!({ "wait_until": "not-a-timestamp" });
+        match execute_wait(&ctx("w"), Some(&cfg)).await {
+            StepOutcome::Proceed(r) => assert_eq!(r.status, "failed"),
+            _ => panic!("an unparseable deadline must not schedule a wait"),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_http_step_without_config_fails() {
+        // Both the absent and the unparseable case: a step with no URL cannot
+        // call anything, and pretending it succeeded would report work that
+        // never happened.
+        for cfg in [None, Some(serde_json::json!({ "nope": 1 }))] {
+            match execute_http(&ctx("h"), cfg.as_ref()).await {
+                StepOutcome::Proceed(r) => {
+                    assert_eq!(r.status, "failed");
+                    assert!(
+                        r.error.unwrap_or_default().contains("config"),
+                        "the failure must name the config problem"
+                    );
+                }
+                _ => panic!("an HTTP step needs a URL"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_basic_step_without_a_function_is_a_no_op_success() {
+        // A BasicStep with nothing to call is deliberately a success: it is the
+        // "do nothing here" marker, not a misconfiguration.
+        match execute_basic(&ctx("b"), None, &None, &callback()).await {
+            StepOutcome::Proceed(r) => assert_eq!(r.status, "success"),
+            _ => panic!("a bare BasicStep must succeed"),
+        }
+    }
+
+    fn callback() -> crate::types::CallbackConfig {
+        crate::types::CallbackConfig::default()
+    }
+
+    fn lazy_pool() -> sqlx::PgPool {
+        sqlx::postgres::PgPool::connect_lazy("postgres://invalid:invalid@127.0.0.1:1/invalid")
+            .expect("lazy pool")
     }
 }

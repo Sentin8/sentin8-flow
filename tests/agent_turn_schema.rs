@@ -181,3 +181,149 @@ async fn the_store_round_trips_the_caller_and_credential() {
         .await
         .ok();
 }
+
+// ── Store behaviour beyond the caller columns ────────────────────────────────
+
+#[tokio::test]
+async fn a_replayed_create_dedupes_while_the_original_is_pending() {
+    let Some(pool) = db_pool().await else {
+        return;
+    };
+    let env_id = sentin8_test_env(&pool).await;
+    let logic = sentin8_flow_server::types::LogicVersion::default();
+    let cb = sentin8_flow_server::types::CallbackConfig::default();
+
+    // Create idempotency (DESIGN §6): an at-least-once producer replaying the
+    // same create must not spawn a second run.
+    let first = sentin8_flow_server::store::insert_workflow(
+        &pool,
+        env_id,
+        "sentin8",
+        "dedupe",
+        &logic,
+        &serde_json::json!({}),
+        &cb,
+        Some("corr-1"),
+        Some("user-1"),
+        None,
+    )
+    .await
+    .expect("first create");
+
+    let second = sentin8_flow_server::store::insert_workflow(
+        &pool,
+        env_id,
+        "sentin8",
+        "dedupe",
+        &logic,
+        &serde_json::json!({}),
+        &cb,
+        Some("corr-1"),
+        Some("user-1"),
+        None,
+    )
+    .await
+    .expect("replayed create");
+
+    assert_eq!(
+        first.id, second.id,
+        "a replayed create must return the original workflow"
+    );
+
+    sqlx::query("DELETE FROM flow.workflows WHERE id = $1")
+        .bind(first.id)
+        .execute(&pool)
+        .await
+        .ok();
+}
+
+#[tokio::test]
+async fn a_different_correlation_id_creates_a_new_workflow() {
+    let Some(pool) = db_pool().await else {
+        return;
+    };
+    let env_id = sentin8_test_env(&pool).await;
+    let logic = sentin8_flow_server::types::LogicVersion::default();
+    let cb = sentin8_flow_server::types::CallbackConfig::default();
+
+    let mut ids = Vec::new();
+    for corr in ["c-a", "c-b"] {
+        let r = sentin8_flow_server::store::insert_workflow(
+            &pool,
+            env_id,
+            "sentin8",
+            "distinct",
+            &logic,
+            &serde_json::json!({}),
+            &cb,
+            Some(corr),
+            None,
+            None,
+        )
+        .await
+        .expect("create");
+        ids.push(r.id);
+    }
+    assert_ne!(
+        ids[0], ids[1],
+        "distinct correlation ids are distinct business transactions"
+    );
+
+    for id in ids {
+        sqlx::query("DELETE FROM flow.workflows WHERE id = $1")
+            .bind(id)
+            .execute(&pool)
+            .await
+            .ok();
+    }
+}
+
+#[tokio::test]
+async fn list_workflows_is_scoped_to_its_env() {
+    let Some(pool) = db_pool().await else {
+        return;
+    };
+    let env_a = sentin8_test_env(&pool).await;
+    let env_b = sentin8_test_env(&pool).await;
+    let logic = sentin8_flow_server::types::LogicVersion::default();
+    let cb = sentin8_flow_server::types::CallbackConfig::default();
+
+    let seeded = sentin8_flow_server::store::insert_workflow(
+        &pool,
+        env_a,
+        "sentin8",
+        "visible",
+        &logic,
+        &serde_json::json!({}),
+        &cb,
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("seed");
+
+    // The other env must not see it. RLS is the backstop; the query's own
+    // env predicate is the primary filter, and this asserts the pair.
+    let in_b = sentin8_flow_server::store::list_workflows(&pool, env_b, None, None, None)
+        .await
+        .expect("list");
+    assert!(
+        !in_b.iter().any(|w| w.id == seeded.id),
+        "workflows must not leak across envs"
+    );
+
+    let in_a = sentin8_flow_server::store::list_workflows(&pool, env_a, None, None, None)
+        .await
+        .expect("list");
+    assert!(
+        in_a.iter().any(|w| w.id == seeded.id),
+        "the owner env must see its own workflow"
+    );
+
+    sqlx::query("DELETE FROM flow.workflows WHERE id = $1")
+        .bind(seeded.id)
+        .execute(&pool)
+        .await
+        .ok();
+}
