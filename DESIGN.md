@@ -249,6 +249,70 @@ Event types: `sentin8:flow:workflow:created|started|completed|failed|waiting|upd
 (payloads: `{workflow_id, logic_id, domain}` / `{workflow_id, state}` /
 `{workflow_id, current_step}` / `{workflow_id, rewind_to}`).
 
+### 4.1 Agent composition - the `agent_turn` step
+
+Multi-agent work inside the platform is a workflow, not a second execution
+engine. A sub-agent invocation is one step kind:
+
+```json
+{ "kind": "agent_turn",
+  "agent_name": "researcher",
+  "input": "$.task",
+  "output": "$.research",
+  "max_iterations": 6 }
+```
+
+The step opens (or reuses) a conversation owned by the workflow's caller,
+posts one turn to `POST /v1/conversations/{id}/turns` on Sentin8:AI, and
+records the returned assistant message as its output.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant E as flow engine
+    participant AI as sentin8:ai
+    participant DB as ai.conversations
+
+    E->>E: step kind = agent_turn
+    E->>AI: POST /v1/conversations (owner = workflow caller)
+    AI-->>E: conversation_id
+    E->>AI: POST /v1/conversations/{id}/turns
+    alt completed
+        AI-->>E: {run_id, stop_reason=completed, message}
+        E->>E: record output, advance
+    else awaiting_approval
+        AI-->>E: {run_id, stop_reason=awaiting_approval, approval_id}
+        E->>E: workflow state = waiting (resumable)
+    else error or budget
+        AI-->>E: {run_id, stop_reason}
+        E->>E: step failed (retry per policy)
+    end
+```
+
+**Decisions and their reasons.**
+
+- **One transcript owner per conversation.** The step never holds transcript
+  state; it passes ids. This preserves AI's invariant that conversation
+  history lives only in AI, and it means a retried step cannot fork history.
+- **The workflow's caller is the authority.** The turn executes under that
+  principal's token, so the sub-agent cannot exceed the workflow's own
+  authority. There is no workflow-scoped escalation.
+- **`awaiting_approval` maps to workflow `waiting`.** This is the whole
+  reason to compose rather than nest loops: a sub-agent that needs a human
+  decision pauses the durable workflow, which already owns waiting/resume
+  state and Cron-driven re-checking. A nested agent loop would have to
+  reinvent that.
+- **Budget is shared.** The turn charges the env and `agent:{name}` budgets,
+  so a workflow's total agent spend is bounded by the same caps as a direct
+  call. There is no separate workflow budget tree to keep in sync.
+- **`max_iterations` is a step-level ceiling that lowers, never raises, the
+  agent policy's `max_turns`.** A step cannot grant an agent more rope than
+  its own policy allows.
+- **Rejected alternative: a `sub_agent` tool kind in AI.** That would put
+  workflow state inside the agent loop, giving the platform two owners of
+  the same retry semantics. The step kind keeps durable state where it
+  already lives.
+
 ## 5. Cross-Cutting Concerns
 
 - **Authentication**: certificate-first `verify_cert_or_token` for
