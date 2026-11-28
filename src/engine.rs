@@ -319,3 +319,67 @@ fn determine_next(step: &StepDef, result: &StepResult) -> Option<String> {
     }
     step.next_step.clone()
 }
+
+#[cfg(test)]
+mod tests {
+    //! Pins step sequencing, which decides where a workflow goes next. A bug
+    //! here silently runs the wrong branch, and the symptom (a workflow that
+    //! "completed" without doing the work) is far from the cause.
+
+    use super::determine_next;
+    use crate::types::{StepDef, StepResult};
+
+    fn step(name: &str, next: Option<&str>) -> StepDef {
+        StepDef {
+            name: name.into(),
+            kind: "BasicStep".into(),
+            next_step: next.map(str::to_string),
+            config: None,
+            on_error: None,
+        }
+    }
+
+    fn result(next: Option<&str>) -> StepResult {
+        let mut r = StepResult::success("s", "BasicStep", "t0", "t1");
+        r.next_step = next.map(str::to_string);
+        r
+    }
+
+    #[test]
+    fn a_result_override_wins_over_the_step_definition() {
+        // A step that computed its branch at runtime must not be overridden by
+        // the static declaration - otherwise conditional routing is dead code.
+        let s = step("a", Some("static_next"));
+        assert_eq!(
+            determine_next(&s, &result(Some("computed_next"))).as_deref(),
+            Some("computed_next")
+        );
+    }
+
+    #[test]
+    fn the_step_definition_applies_when_the_result_is_silent() {
+        let s = step("a", Some("declared_next"));
+        assert_eq!(
+            determine_next(&s, &result(None)).as_deref(),
+            Some("declared_next")
+        );
+    }
+
+    #[test]
+    fn sequential_order_applies_when_nothing_declares_a_next() {
+        // None means "fall through to the following step", which is the
+        // common case. Returning a wrong value here would skip or repeat work.
+        let s = step("a", None);
+        assert_eq!(determine_next(&s, &result(None)), None);
+    }
+
+    #[test]
+    fn an_empty_result_override_is_treated_as_a_real_target() {
+        // An explicitly empty next_step is a declaration, not an absence.
+        // Documenting the actual behaviour so a future change to it is
+        // deliberate: the engine later validates the target exists and fails
+        // the workflow with "branch target not found" if it does not.
+        let s = step("a", Some("declared"));
+        assert_eq!(determine_next(&s, &result(Some(""))).as_deref(), Some(""));
+    }
+}

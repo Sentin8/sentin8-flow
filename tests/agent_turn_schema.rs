@@ -43,7 +43,7 @@ async fn a_workflow_records_the_caller_and_a_credential_reference() {
     let Some(pool) = db_pool().await else {
         return;
     };
-    let env_id = sentin8_ai_test_env(&pool).await;
+    let env_id = sentin8_test_env(&pool).await;
 
     in_env!(&pool, env_id, |tx| {
         sqlx::query(
@@ -79,7 +79,7 @@ async fn a_service_created_workflow_honestly_records_no_caller() {
     let Some(pool) = db_pool().await else {
         return;
     };
-    let env_id = sentin8_ai_test_env(&pool).await;
+    let env_id = sentin8_test_env(&pool).await;
 
     in_env!(&pool, env_id, |tx| {
         // A workflow created by a service alone has no caller and no
@@ -108,7 +108,7 @@ async fn a_service_created_workflow_honestly_records_no_caller() {
 }
 
 /// Seed a throwaway env so the tenant-scoped inserts have a context.
-async fn sentin8_ai_test_env(pool: &sqlx::PgPool) -> uuid::Uuid {
+async fn sentin8_test_env(pool: &sqlx::PgPool) -> uuid::Uuid {
     let org_id = uuid::Uuid::new_v4();
     let env_id = uuid::Uuid::new_v4();
     let mut tx = pool.begin().await.unwrap();
@@ -131,4 +131,53 @@ async fn sentin8_ai_test_env(pool: &sqlx::PgPool) -> uuid::Uuid {
     .await;
     tx.commit().await.unwrap();
     env_id
+}
+
+#[tokio::test]
+async fn the_store_round_trips_the_caller_and_credential() {
+    let Some(pool) = db_pool().await else {
+        return;
+    };
+    let env_id = sentin8_test_env(&pool).await;
+
+    // Through the real store function, not raw SQL: a mismatch between the
+    // INSERT column list and the row mapping is invisible to raw-SQL tests and
+    // is exactly how `caller_credential_ref` vs `caller_credential` slipped
+    // through once.
+    let record = sentin8_flow_server::store::insert_workflow(
+        &pool,
+        env_id,
+        "sentin8",
+        "roundtrip",
+        &sentin8_flow_server::types::LogicVersion::default(),
+        &serde_json::json!({}),
+        &sentin8_flow_server::types::CallbackConfig::default(),
+        None,
+        Some("user-42"),
+        Some("secrets://flow/caller"),
+    )
+    .await
+    .expect("insert through the store");
+
+    assert_eq!(record.caller_sub.as_deref(), Some("user-42"));
+    assert_eq!(
+        record.caller_credential.as_deref(),
+        Some("secrets://flow/caller"),
+        "the credential reference must survive the round trip"
+    );
+
+    // And re-reading it (the path the engine uses) returns the same values.
+    let fetched = sentin8_flow_server::store::get_workflow(&pool, env_id, record.id)
+        .await
+        .expect("read back");
+
+    assert_eq!(fetched.caller_sub, record.caller_sub);
+    assert_eq!(fetched.caller_credential, record.caller_credential);
+
+    // Clean up so repeated runs do not accumulate rows.
+    sqlx::query("DELETE FROM flow.workflows WHERE id = $1")
+        .bind(record.id)
+        .execute(&pool)
+        .await
+        .ok();
 }
