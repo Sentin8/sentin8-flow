@@ -40,6 +40,7 @@ pub mod registration;
 /// Axum router and server.
 pub mod server;
 /// Generic step executors (HTTP, manual decision, etc.).
+pub mod steps_agent;
 pub mod steps_generic;
 /// Durable workflow storage.
 pub mod store;

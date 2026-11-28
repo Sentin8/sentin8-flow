@@ -28,7 +28,7 @@ pub enum StepOutcome {
     Waiting(StepResult, Option<chrono::DateTime<chrono::Utc>>),
 }
 
-fn now_iso() -> String {
+pub(crate) fn now_iso() -> String {
     chrono::Utc::now().to_rfc3339()
 }
 
@@ -381,6 +381,11 @@ pub async fn execute_initiate_instruction(
         &cfg.input,
         callback,
         sc.correlation_id.as_deref(),
+        // The child runs for the same principal as its parent: a spawned
+        // workflow is part of the same business transaction, and a sub-agent
+        // inside it acts for the same user.
+        None,
+        None,
     )
     .await;
     match child {

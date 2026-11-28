@@ -205,6 +205,14 @@ pub struct CreateWorkflowRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     /// correlation identifier.
     pub correlation_id: Option<String>,
+    /// `secrets://` reference to the caller's credential (DESIGN.md §4.1).
+    ///
+    /// Required for any workflow whose logic contains an `agent_turn` step.
+    /// A reference rather than a token: the caller's own credential stays in
+    /// Sentin8:Secrets, and flow exchanges it for a short-lived delegated
+    /// token only for the duration of the step.
+    #[serde(default)]
+    pub caller_credential: Option<String>,
 }
 
 /// Deserialize a typed struct from a JSON string or object.
@@ -303,6 +311,22 @@ pub struct WorkflowRecord {
     pub scheduled_at: Option<chrono::DateTime<chrono::Utc>>,
     /// The callback config.
     pub callback_config: CallbackConfig,
+    /// The subject (user) this workflow runs for (DESIGN.md §4.1).
+    ///
+    /// Used by `agent_turn` to obtain a delegated token, so a sub-agent runs
+    /// under the caller's authority rather than flow's. None when the
+    /// workflow was created by a service alone - an `agent_turn` step then
+    /// fails rather than silently running as flow.
+    #[serde(default)]
+    pub caller_sub: Option<String>,
+    /// `secrets://` reference to the caller's credential (DESIGN.md §4.1).
+    ///
+    /// A reference, never a token: `agent_turn` reads it to exchange for a
+    /// delegated token, and no other code path touches it. None when the
+    /// workflow was created without one, in which case an `agent_turn` step
+    /// fails rather than running as the flow service.
+    #[serde(default)]
+    pub caller_credential: Option<String>,
     /// created time.
     pub created_at: chrono::DateTime<chrono::Utc>,
     /// updated time.

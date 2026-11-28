@@ -45,6 +45,8 @@ pub struct FlowConfig {
     /// Shared Auth client - constructed once so the discovery and JWKS
     /// caches are reused across every request (5-minute TTL each).
     /// Cloning is cheap (the caches live behind an `Arc`).
+    /// Sentin8:AI base URL, for `agent_turn` steps (DESIGN.md §4.1).
+    pub sentin8_ai_url: String,
     /// The auth client.
     pub auth_client: AuthClient,
 }
@@ -70,6 +72,8 @@ impl FlowConfig {
             sentin8_bus_url: env::var("SENTIN8_BUS_URL").unwrap_or_else(|_| cfg.sentin8_bus_url()),
             sentin8_func_url: env::var("SENTIN8_FUNC_URL")
                 .unwrap_or_else(|_| cfg.sentin8_func_url()),
+            sentin8_ai_url: env::var("SENTIN8_AI_URL")
+                .unwrap_or_else(|_| format!("https://{}", cfg.platform_domain("sentin8:ai"))),
             handler_profiles: Self::handler_profiles_from_env(),
             auth_client: AuthClient::new(ClientOptions {
                 base_url: env::var("SENTIN8_AUTH_ISSUER")

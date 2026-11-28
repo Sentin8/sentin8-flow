@@ -116,6 +116,10 @@ pub async fn build_state(
         http: proxy_back_http,
         registry: registry.clone(),
         func_client,
+        // `agent_turn` needs both: the AI turn endpoint, and the auth issuer
+        // for the RFC 8693 exchange of the caller's credential.
+        ai_url: config.sentin8_ai_url.clone(),
+        auth_url: config.sentin8_auth_issuer.clone(),
     });
 
     // ── Sentin8:Policy (- shell-owned boot): consume the

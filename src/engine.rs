@@ -9,6 +9,7 @@ use sentin8_flow_sdk::contracts::WorkflowState;
 use uuid::Uuid;
 
 use crate::proxy_back::{self, HandlerRegistry};
+use crate::steps_agent;
 use crate::steps_generic::{self, StepOutcome};
 use crate::store;
 use crate::types::{
@@ -35,6 +36,10 @@ pub struct Engine {
     pub registry: HandlerRegistry,
     /// The func client.
     pub func_client: Option<sentin8_func_sdk::client::FuncClient>,
+    /// Sentin8:AI base URL, for `agent_turn` steps.
+    pub ai_url: String,
+    /// Auth issuer, for the RFC 8693 exchange an `agent_turn` performs.
+    pub auth_url: String,
 }
 
 impl Engine {
@@ -133,7 +138,21 @@ impl Engine {
                 correlation_id: record.correlation_id.clone(),
             };
 
-            let outcome = if steps_generic::is_generic(&step.kind) {
+            let outcome = if steps_agent::is_agent_turn(&step.kind) {
+                // Agent composition (DESIGN.md §4.1): the sub-agent turn runs
+                // under the WORKFLOW CALLER's authority, exchanged from the
+                // credential recorded at create time. Never flow's own
+                // identity - that would exceed what the workflow was granted.
+                steps_agent::execute_agent_turn(
+                    &sc,
+                    step.config.as_ref(),
+                    record.caller_credential.as_deref(),
+                    record.caller_sub.as_deref(),
+                    &self.ai_url,
+                    &self.auth_url,
+                )
+                .await
+            } else if steps_generic::is_generic(&step.kind) {
                 steps_generic::execute_generic(
                     &sc,
                     &step.kind,
@@ -211,7 +230,7 @@ impl Engine {
                                 + chrono::Duration::seconds(DEFAULT_WAIT_DEADLINE_SECS),
                         ),
                     };
-                    final_state = WorkflowState::Waiting;
+                    final_state = steps_generic::state_waiting();
                     current_step = Some(step.name.clone());
                     break;
                 }

@@ -97,6 +97,13 @@ pub async fn create_workflow(
         &req.input,
         &req.callback_config,
         req.correlation_id.as_deref(),
+        // The caller a sub-agent step may act for (DESIGN.md §4.1). A user
+        // token's holder is the caller; a service-created workflow records
+        // None rather than borrowing an identity it does not have.
+        Some(a.holding_subject().as_str()).filter(|s| !s.is_empty()),
+        // A `secrets://` reference, never a token. Only `agent_turn` reads it,
+        // and only to exchange for a delegated token.
+        req.caller_credential.as_deref(),
     )
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;

@@ -40,6 +40,7 @@ mod registration;
 #[allow(dead_code)]
 mod server;
 #[allow(dead_code)]
+mod steps_agent;
 mod steps_generic;
 #[allow(dead_code)]
 mod store;

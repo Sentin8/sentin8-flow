@@ -31,6 +31,8 @@ pub async fn insert_workflow(
     input: &serde_json::Value,
     callback_config: &CallbackConfig,
     correlation_id: Option<&str>,
+    caller_sub: Option<&str>,
+    caller_credential: Option<&str>,
 ) -> Result<WorkflowRecord, sqlx::Error> {
     let mut tx = pool.begin().await?;
     set_tenant_context(&mut tx, env_id).await;
@@ -39,14 +41,15 @@ pub async fn insert_workflow(
     // instead of spawning a duplicate run.
     let inserted = sqlx::query(
         r#"INSERT INTO workflows
-             (env_id, domain, logic_id, logic, state, correlation_id, input, callback_config)
-           VALUES ($1, $2, $3, $4, 'pending', $5, $6, $7)
+             (env_id, domain, logic_id, logic, state, correlation_id, input,
+              callback_config, caller_sub, caller_credential)
+           VALUES ($1, $2, $3, $4, 'pending', $5, $6, $7, $8, $9)
            ON CONFLICT (env_id, logic_id, correlation_id)
              WHERE state = 'pending' AND correlation_id IS NOT NULL
            DO NOTHING
            RETURNING id, env_id, domain, logic_id, logic, state, correlation_id,
                      input, output, current_step, step_results, error_message, scheduled_at,
-                     callback_config, created_at, updated_at, completed_at"#,
+                     callback_config, caller_sub, caller_credential, created_at, updated_at, completed_at"#,
     )
     .bind(env_id)
     .bind(domain)
@@ -55,6 +58,8 @@ pub async fn insert_workflow(
     .bind(correlation_id)
     .bind(input)
     .bind(serde_json::to_value(callback_config).unwrap_or_default())
+    .bind(caller_sub)
+    .bind(caller_credential)
     .fetch_one(&mut *tx)
     .await;
     let row = match inserted {
@@ -65,7 +70,7 @@ pub async fn insert_workflow(
             sqlx::query(
                 r#"SELECT id, env_id, domain, logic_id, logic, state, correlation_id,
                           input, output, current_step, step_results, error_message, scheduled_at,
-                          callback_config, created_at, updated_at, completed_at
+                          callback_config, caller_sub, caller_credential, created_at, updated_at, completed_at
                      FROM workflows
                     WHERE env_id = $1 AND logic_id = $2 AND correlation_id = $3
                       AND state = 'pending'
@@ -94,7 +99,7 @@ pub async fn get_workflow(
     let row = sqlx::query(
         r#"SELECT id, env_id, domain, logic_id, logic, state, correlation_id,
                   input, output, current_step, step_results, error_message, scheduled_at,
-                  callback_config, created_at, updated_at, completed_at
+                  callback_config, caller_sub, caller_credential, created_at, updated_at, completed_at
              FROM workflows WHERE id = $1"#,
     )
     .bind(id)
@@ -134,7 +139,7 @@ pub async fn list_workflows(
     let rows = sqlx::query(
         r#"SELECT id, env_id, domain, logic_id, logic, state, correlation_id,
                   input, output, current_step, step_results, error_message, scheduled_at,
-                  callback_config, created_at, updated_at, completed_at
+                  callback_config, caller_sub, caller_credential, created_at, updated_at, completed_at
              FROM workflows
             WHERE ($1::text IS NULL OR domain = $1)
               AND ($2::text IS NULL OR state = $2)
@@ -190,7 +195,7 @@ pub async fn update_workflow(
               AND state IN ('pending', 'processing', 'waiting')
             RETURNING id, env_id, domain, logic_id, logic, state, correlation_id,
                       input, output, current_step, step_results, error_message, scheduled_at,
-                      callback_config, created_at, updated_at, completed_at"#,
+                      callback_config, caller_sub, caller_credential, created_at, updated_at, completed_at"#,
     )
     .bind(id)
     .bind(state_str)
@@ -258,6 +263,8 @@ pub(crate) fn row_to_record(row: &sqlx::postgres::PgRow) -> WorkflowRecord {
                 host_functions: std::collections::HashMap::new(),
             }
         }),
+        caller_sub: row.get("caller_sub"),
+        caller_credential: row.get("caller_credential"),
         created_at: row.get("created_at"),
         updated_at: row.get("updated_at"),
         completed_at: row.get("completed_at"),

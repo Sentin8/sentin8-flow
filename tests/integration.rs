@@ -438,6 +438,8 @@ fn workflow_record_serializes_without_org_id() {
         error_message: None,
         scheduled_at: None,
         callback_config: CallbackConfig::default(),
+        caller_sub: None,
+        caller_credential: None,
         created_at: chrono::Utc::now(),
         updated_at: chrono::Utc::now(),
         completed_at: None,

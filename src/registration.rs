@@ -60,6 +60,10 @@ const ADMIN_UI_PAGES: &[AdminUiPage] = &[
 ];
 
 const SQL_1_INIT: &str = include_str!("../sql/init.sql");
+/// Agent composition (DESIGN.md §4.1): the workflow caller and their
+/// credential REFERENCE, so an `agent_turn` step can run under the caller's
+/// authority.
+const SQL_2_AGENT_TURN: &str = include_str!("../sql/agent_turn.sql");
 
 /// Serialize the utoipa OpenAPI spec (used for the `all` and `openapi` sections).
 
@@ -126,7 +130,7 @@ const M2M_GRANTS: &[sentin8::registration::M2mGrant] = &[
 
 /// Handle print.
 pub fn print(section: Option<String>) -> anyhow::Result<()> {
-        // The utoipa dump lives OUTSIDE this file (OPENAPI_DUMP static in
+    // The utoipa dump lives OUTSIDE this file (OPENAPI_DUMP static in
     // main.rs/lib.rs): test harnesses embedding this file via #[path] carry
     // neither the static nor the openapi module and never print a spec.
     #[cfg(not(test))]
@@ -158,11 +162,18 @@ pub fn print(section: Option<String>) -> anyhow::Result<()> {
             service_flag: "flow",
             pages: ADMIN_UI_PAGES,
         }),
-        sql_migrations: vec![SqlMigration {
-            version: 1,
-            name: "init",
-            sql: SQL_1_INIT,
-        }],
+        sql_migrations: vec![
+            SqlMigration {
+                version: 1,
+                name: "init",
+                sql: SQL_1_INIT,
+            },
+            SqlMigration {
+                version: 2,
+                name: "agent_turn",
+                sql: SQL_2_AGENT_TURN,
+            },
+        ],
         pg_roles: PG_ROLES,
         policies: POLICIES,
         relations: RELATIONS,
