@@ -88,7 +88,7 @@ sentin8-m2m = { git = "https://github.com/Sentin8/sentin8-sdk", tag = "sdk-v1.1.
 sentin8-tls = { git = "https://github.com/Sentin8/sentin8-sdk", tag = "sdk-v1.1.5" }
 sentin8-flow-client = { path = "sdk/crates/flow-client" }
 sentin8-flow-contracts = { path = "sdk/crates/flow-contracts" }
-sentin8-func-sdk = { git = "https://github.com/Sentin8/sentin8-func", tag = "func-sdk-v1.0.0" }
+sentin8-func-sdk = { git = "https://github.com/Sentin8/sentin8-func", tag = "func-sdk-v1.0.1" }
 sentin8-flow-sdk = { path = "sdk/facade" }
 
 # Dev-tree SDK override (temporary local iteration) - resolve the SDK from
