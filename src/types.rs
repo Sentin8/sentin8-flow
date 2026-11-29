@@ -187,7 +187,7 @@ pub struct StepContext {
 
 /// CreateWorkflowRequest - body of `POST /v1/workflows`.
 /// The `logic`, `input`, and `callback_config` fields accept either a JSON
-/// object or a JSON string (from RFW forms which send text fields as strings).
+/// object or a JSON string (from SDUI forms which send text fields as strings).
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 /// Request body for createworkflow.
 pub struct CreateWorkflowRequest {
@@ -216,7 +216,7 @@ pub struct CreateWorkflowRequest {
 }
 
 /// Deserialize a typed struct from a JSON string or object.
-/// RFW forms send text fields as strings; this parses them into the target type.
+/// SDUI forms send text fields as strings; this parses them into the target type.
 fn deserialize_json_string<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -394,7 +394,7 @@ pub struct ProxyBackResponse {
 
 #[cfg(test)]
 mod tests {
-    //! Pins the RFW form tolerance: admin forms send complex fields as JSON
+    //! Pins the SDUI form tolerance: admin forms send complex fields as JSON
     //! STRINGS, API clients send them as objects. Both must work on the same
     //! request type, or the admin UI silently posts defaults.
 
@@ -415,7 +415,7 @@ mod tests {
 
     #[test]
     fn create_workflow_accepts_logic_as_a_json_string() {
-        // The RFW admin form path. Dropping this would break every admin UI
+        // The SDUI admin form path. Dropping this would break every admin UI
         // submission while the API path kept working.
         let inner = serde_json::json!({ "logic_id": "l2", "version": 1, "steps": [] }).to_string();
         let json = serde_json::json!({
