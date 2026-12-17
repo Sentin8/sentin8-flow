@@ -4022,7 +4022,6 @@ dependencies = [
  "sentin8-outbox",
  "sentin8-registration",
  "sentin8-sdui",
- "sentin8-secrets",
  "sentin8-service-discovery",
  "sentin8-shell",
  "sentin8-shield",
@@ -4252,7 +4251,7 @@ dependencies = [
 [[package]]
 name = "sentin8-func-client"
 version = "1.0.2"
-source = "git+https://github.com/Sentin8/sentin8-func?tag=func-sdk-v1.0.5#8f40178ef6d7194e774d78ba39c456a77cad2113"
+source = "git+https://github.com/Sentin8/sentin8-func?tag=func-sdk-v1.0.6#dbd0c3251719282824e5e111e50d7ad775d7ec14"
 dependencies = [
  "reqwest 0.12.28",
  "sentin8-middleware",
@@ -4266,7 +4265,7 @@ dependencies = [
 [[package]]
 name = "sentin8-func-sdk"
 version = "1.0.0"
-source = "git+https://github.com/Sentin8/sentin8-func?tag=func-sdk-v1.0.5#8f40178ef6d7194e774d78ba39c456a77cad2113"
+source = "git+https://github.com/Sentin8/sentin8-func?tag=func-sdk-v1.0.6#dbd0c3251719282824e5e111e50d7ad775d7ec14"
 dependencies = [
  "sentin8-func-client",
 ]
@@ -4403,21 +4402,6 @@ dependencies = [
  "serde",
  "serde_json",
  "utoipa",
-]
-
-[[package]]
-name = "sentin8-secrets"
-version = "1.0.0"
-dependencies = [
- "async-trait",
- "reqwest 0.12.28",
- "sentin8-m2m",
- "sentin8-middleware",
- "serde",
- "serde_json",
- "thiserror 1.0.69",
- "tracing",
- "uuid",
 ]
 
 [[package]]
