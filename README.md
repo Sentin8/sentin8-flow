@@ -47,7 +47,7 @@ stateDiagram-v2
 
 - **Storage** - `flow.workflows` (RLS env-scoped): id, env, domain,
   logic id, state, input/output, current step, step results, callback
-  config, timestamps.
+  config, the caller and credential reference, timestamps.
 - **Execution** - the engine advances one step at a time: a
   `BasicStep`/`HttpStep` executes built-in or proxies back to the
   owning service; a `ManualDecisionStep` parks in `Waiting`.

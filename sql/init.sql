@@ -22,6 +22,13 @@ CREATE TABLE IF NOT EXISTS flow.workflows (
     error_message   TEXT,
     scheduled_at    TIMESTAMPTZ,
     callback_config JSONB NOT NULL DEFAULT '{}',
+    -- Agent composition (DESIGN.md §4.1): who the workflow runs for, and the
+    -- `secrets://` reference to the caller's credential. An `agent_turn`
+    -- step runs under the CALLER's authority, never flow's, so the caller is
+    -- recorded at create time. A workflow created without one honestly
+    -- records NULL and cannot run `agent_turn` (never borrows an identity).
+    caller_sub          TEXT,
+    caller_credential   TEXT,
     created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
     completed_at    TIMESTAMPTZ
@@ -32,6 +39,9 @@ CREATE INDEX IF NOT EXISTS idx_flow_workflows_domain ON flow.workflows (domain);
 CREATE INDEX IF NOT EXISTS idx_flow_workflows_state ON flow.workflows (state);
 CREATE INDEX IF NOT EXISTS idx_flow_workflows_correlation ON flow.workflows (correlation_id) WHERE correlation_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_flow_workflows_due ON flow.workflows (scheduled_at) WHERE state = 'waiting' AND scheduled_at IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_flow_workflows_caller
+    ON flow.workflows (env_id, caller_sub)
+    WHERE caller_sub IS NOT NULL;
 
 -- Create idempotency (flow DESIGN §6, principles §6.7): a replayed create
 -- with the same (env, logic, correlation) while the workflow is still
