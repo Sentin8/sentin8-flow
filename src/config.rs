@@ -84,7 +84,7 @@ impl FlowConfig {
     }
 
     /// Discover `SENTIN8_FLOW_HANDLER_*` env vars. For a domain
-    /// `bank8_payments`, the vars are `SENTIN8_FLOW_HANDLER_BANK8_PAYMENTS_URL`,
+    /// `example_payments`, the vars are `SENTIN8_FLOW_HANDLER_EXAMPLE_PAYMENTS_URL`,
     /// `..._TOKEN`, `..._PATH`. A domain is included when at least `_URL` is set.
     fn handler_profiles_from_env() -> Vec<HandlerEnvConfig> {
         let mut domains: Vec<String> = env::vars()
