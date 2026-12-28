@@ -88,6 +88,10 @@ pub async fn create_workflow(
         .as_deref()
         .and_then(|s| uuid::Uuid::parse_str(s).ok())
         .unwrap_or_else(|| a.env_id());
+    // Sequence-step keys are validated here as well as at execution
+    // (DESIGN.md §5, invariant 7): a bad key is a 400 at creation.
+    crate::steps_generic::validate_logic_sequences(&req.logic.steps)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     let record = store::insert_workflow(
         &state.pool,
         env_id,

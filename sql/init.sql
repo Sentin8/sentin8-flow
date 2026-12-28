@@ -55,21 +55,42 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_flow_workflows_idem
 ALTER TABLE flow.workflows ENABLE ROW LEVEL SECURITY;
 ALTER TABLE flow.workflows FORCE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS flow_workflows_select ON flow.workflows;
-CREATE POLICY flow_workflows_select ON flow.workflows FOR SELECT USING (sentin8_context_initialized() AND (sentin8_bypass_rls() OR (env_id = sentin8_current_env_id())));
+CREATE POLICY flow_workflows_select ON flow.workflows FOR SELECT USING (sentin8_context_initialized() AND (env_id = sentin8_current_env_id()));
 DROP POLICY IF EXISTS flow_workflows_insert ON flow.workflows;
-CREATE POLICY flow_workflows_insert ON flow.workflows FOR INSERT WITH CHECK (sentin8_context_initialized() AND (sentin8_bypass_rls() OR (env_id = sentin8_current_env_id())));
+CREATE POLICY flow_workflows_insert ON flow.workflows FOR INSERT WITH CHECK (sentin8_context_initialized() AND (env_id = sentin8_current_env_id()));
 DROP POLICY IF EXISTS flow_workflows_update ON flow.workflows;
-CREATE POLICY flow_workflows_update ON flow.workflows FOR UPDATE USING (sentin8_context_initialized() AND (sentin8_bypass_rls() OR (env_id = sentin8_current_env_id())));
+CREATE POLICY flow_workflows_update ON flow.workflows FOR UPDATE USING (sentin8_context_initialized() AND (env_id = sentin8_current_env_id()));
 DROP POLICY IF EXISTS flow_workflows_delete ON flow.workflows;
-CREATE POLICY flow_workflows_delete ON flow.workflows FOR DELETE USING (sentin8_context_initialized() AND (sentin8_bypass_rls() OR (env_id = sentin8_current_env_id())));
+CREATE POLICY flow_workflows_delete ON flow.workflows FOR DELETE USING (sentin8_context_initialized() AND (env_id = sentin8_current_env_id()));
+
+-- ── Sequence counters (DESIGN.md §5, invariant 7) ───────────────────────
+-- `SequenceStep` allocates monotonic numbers per (env, key) as rows. No
+-- runtime DDL and no interpolated identifiers: the key travels as a bind
+-- parameter and is constrained by the pattern here as well as in the handler.
+CREATE TABLE IF NOT EXISTS flow.sequences (
+    env_id  UUID   NOT NULL,
+    key     TEXT   NOT NULL CHECK (key ~ '^[a-z0-9_]{1,64}$'),
+    value   BIGINT NOT NULL DEFAULT 0,
+    PRIMARY KEY (env_id, key)
+);
+ALTER TABLE flow.sequences ENABLE ROW LEVEL SECURITY;
+ALTER TABLE flow.sequences FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS flow_sequences_select ON flow.sequences;
+CREATE POLICY flow_sequences_select ON flow.sequences FOR SELECT USING (sentin8_context_initialized() AND (env_id = sentin8_current_env_id()));
+DROP POLICY IF EXISTS flow_sequences_insert ON flow.sequences;
+CREATE POLICY flow_sequences_insert ON flow.sequences FOR INSERT WITH CHECK (sentin8_context_initialized() AND (env_id = sentin8_current_env_id()));
+DROP POLICY IF EXISTS flow_sequences_update ON flow.sequences;
+CREATE POLICY flow_sequences_update ON flow.sequences FOR UPDATE USING (sentin8_context_initialized() AND (env_id = sentin8_current_env_id()));
 
 -- ── Grants ──
 
 -- sentin8_flow_service: DML on all flow tables.
 GRANT SELECT, INSERT, UPDATE, DELETE ON flow.workflows TO sentin8_flow_service;
+GRANT SELECT, INSERT, UPDATE, DELETE ON flow.sequences TO sentin8_flow_service;
 
 
 -- ── Local outbox (DBX, architecture-principles §6.7) ─────────────────────
+
 -- Producer path: flow.outbox rows commit in the SAME transaction as the
 -- domain change; the shell-spawned relay (shell boot step 8b, LISTEN
 -- flow_outbox_changed + 5s safety poll) pushes them to Bus

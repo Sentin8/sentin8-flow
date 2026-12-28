@@ -131,7 +131,22 @@ pub async fn execute_http(sc: &StepContext, config: Option<&serde_json::Value>) 
             "missing or invalid config",
         ));
     };
-    let client = sentin8::middleware::http_client::Sentin8HttpClient::new();
+    // the step URL is tenant-authored; ride the egress guard
+    // (https only, no redirects, bounded, interior addresses refused) while
+    // keeping the correlation-id propagation the HTTP client provides.
+    let client = match sentin8::middleware::outbound_fetch::guarded_client() {
+        Ok(c) => sentin8::middleware::http_client::Sentin8HttpClient::from_client(c),
+        Err(e) => {
+            let ended = now_iso();
+            return StepOutcome::Proceed(StepResult::failure(
+                &sc.current_step,
+                "HTTPStep",
+                &started,
+                &ended,
+                &format!("egress guard: {e}"),
+            ));
+        }
+    };
     let mut req = match cfg.method.to_uppercase().as_str() {
         "POST" => client.post(&cfg.url),
         "PUT" => client.put(&cfg.url),
@@ -211,7 +226,20 @@ pub async fn execute_http_async(
             "missing config",
         ));
     };
-    let client = sentin8::middleware::http_client::Sentin8HttpClient::new();
+    // the step URL is tenant-authored; ride the egress guard.
+    let client = match sentin8::middleware::outbound_fetch::guarded_client() {
+        Ok(c) => sentin8::middleware::http_client::Sentin8HttpClient::from_client(c),
+        Err(e) => {
+            let ended = now_iso();
+            return StepOutcome::Proceed(StepResult::failure(
+                &sc.current_step,
+                "HTTPAsyncStep",
+                &started,
+                &ended,
+                &format!("egress guard: {e}"),
+            ));
+        }
+    };
     let mut req = match cfg.method.to_uppercase().as_str() {
         "POST" => client.post(&cfg.url),
         "PUT" => client.put(&cfg.url),
@@ -418,6 +446,45 @@ struct SequenceStepConfig {
     key: String,
 }
 
+/// Pattern a sequence key must match: lower-case letters, digits, underscore,
+/// at most 64 characters. Pinned in the DB CHECK constraint as well.
+const SEQUENCE_KEY_PATTERN: &str = r"^[a-z0-9_]{1,64}$";
+
+/// Validate a `SequenceStep` key (defaults to `default` when absent).
+///
+/// Returns `Err` with the offending key when it does not match
+/// [`SEQUENCE_KEY_PATTERN`]. Called at workflow creation and at execution.
+pub fn validate_sequence_key(config: Option<&serde_json::Value>) -> Result<String, String> {
+    let cfg: Option<SequenceStepConfig> =
+        config.and_then(|c| serde_json::from_value(c.clone()).ok());
+    // An absent or empty key means the `default` counter.
+    let key = cfg
+        .map(|c| c.key)
+        .filter(|k| !k.is_empty())
+        .unwrap_or_else(|| "default".into());
+    let ok = !key.is_empty()
+        && key.len() <= 64
+        && key
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+    if !ok {
+        return Err(format!(
+            "invalid sequence key {key:?}: must match {SEQUENCE_KEY_PATTERN}"
+        ));
+    }
+    Ok(key)
+}
+
+/// Validate every `SequenceStep` in a logic definition at workflow creation.
+pub fn validate_logic_sequences(steps: &[crate::types::StepDef]) -> Result<(), String> {
+    for step in steps {
+        if step.kind == "SequenceStep" {
+            validate_sequence_key(step.config.as_ref())?;
+        }
+    }
+    Ok(())
+}
+
 /// Execute sequence.
 pub async fn execute_sequence(
     sc: &StepContext,
@@ -426,37 +493,70 @@ pub async fn execute_sequence(
 ) -> StepOutcome {
     let started = now_iso();
     let ended = now_iso();
-    let cfg: Option<SequenceStepConfig> =
-        config.and_then(|c| serde_json::from_value(c.clone()).ok());
-    let key = cfg.map(|c| c.key).unwrap_or_else(|| "default".into());
-    // Use a Postgres sequence for monotonic numbers per (org, env, key).
-    let seq_name = format!("sentin8_flow_seq_{}", key.replace('-', "_"));
-    let mut conn = match pool.acquire().await {
-        Ok(c) => c,
+    // The key is validated before any database work; a bad key fails the step
+    // without touching the counter table (DESIGN.md §5, invariant 7).
+    let key = match validate_sequence_key(config) {
+        Ok(k) => k,
         Err(e) => {
             return StepOutcome::Proceed(StepResult::failure(
                 &sc.current_step,
                 "SequenceStep",
                 &started,
                 &ended,
-                &e.to_string(),
+                &e,
             ))
         }
     };
-    let _ = sqlx::query("SELECT sentin8_set_tenant_context($1)")
+    let mut tx = match pool.begin().await {
+        Ok(t) => t,
+        Err(_) => {
+            return StepOutcome::Proceed(StepResult::failure(
+                &sc.current_step,
+                "SequenceStep",
+                &started,
+                &ended,
+                "sequence step: database unavailable",
+            ))
+        }
+    };
+    if sqlx::query("SELECT sentin8_set_tenant_context($1)")
         .bind(sc.env_id)
-        .execute(&mut *conn)
-        .await;
-    let _ = sqlx::query(&format!("CREATE SEQUENCE IF NOT EXISTS {seq_name}"))
-        .execute(&mut *conn)
-        .await;
-    let row = sqlx::query(&format!("SELECT nextval('{seq_name}') AS val"))
-        .fetch_one(&mut *conn)
-        .await;
+        .execute(&mut *tx)
+        .await
+        .is_err()
+    {
+        return StepOutcome::Proceed(StepResult::failure(
+            &sc.current_step,
+            "SequenceStep",
+            &started,
+            &ended,
+            "sequence step: tenant context failed",
+        ));
+    }
+    let row = sqlx::query(
+        "INSERT INTO flow.sequences (env_id, key, value) VALUES ($1, $2, 1) \
+         ON CONFLICT (env_id, key) DO UPDATE SET value = flow.sequences.value + 1 \
+         RETURNING value",
+    )
+    .bind(sc.env_id)
+    .bind(&key)
+    .fetch_one(&mut *tx)
+    .await;
     match row {
         Ok(r) => {
-            use sqlx::Row;
-            let val: i64 = r.get("val");
+            let val: i64 = match sqlx::Row::try_get(&r, "value") {
+                Ok(v) => v,
+                Err(_) => {
+                    return StepOutcome::Proceed(StepResult::failure(
+                        &sc.current_step,
+                        "SequenceStep",
+                        &started,
+                        &ended,
+                        "sequence step: counter read failed",
+                    ))
+                }
+            };
+            let _ = tx.commit().await;
             StepOutcome::Proceed(StepResult {
                 step_name: sc.current_step.clone(),
                 kind: "SequenceStep".into(),
@@ -468,13 +568,16 @@ pub async fn execute_sequence(
                 ended_at: ended,
             })
         }
-        Err(e) => StepOutcome::Proceed(StepResult::failure(
-            &sc.current_step,
-            "SequenceStep",
-            &started,
-            &ended,
-            &e.to_string(),
-        )),
+        Err(_) => {
+            let _ = tx.rollback().await;
+            StepOutcome::Proceed(StepResult::failure(
+                &sc.current_step,
+                "SequenceStep",
+                &started,
+                &ended,
+                "sequence step: counter update failed",
+            ))
+        }
     }
 }
 
@@ -708,6 +811,76 @@ mod tests {
 
     fn callback() -> crate::types::CallbackConfig {
         crate::types::CallbackConfig::default()
+    }
+
+    #[test]
+    fn sequence_keys_are_pattern_validated() {
+        // Valid: lower-case letters, digits, underscore, up to 64 chars.
+        for key in ["default", "invoice_number", "orders_2026", "a"] {
+            let cfg = serde_json::json!({ "key": key });
+            assert_eq!(
+                validate_sequence_key(Some(&cfg)).as_deref(),
+                Ok(key),
+                "{key} must be accepted"
+            );
+        }
+        // Absent key falls back to `default`; no config is the same.
+        assert_eq!(
+            validate_sequence_key(Some(&serde_json::json!({}))).as_deref(),
+            Ok("default")
+        );
+        assert_eq!(validate_sequence_key(None).as_deref(), Ok("default"));
+        // Invalid: SQL metacharacters, spaces, upper case, leading digit
+        // (pattern requires at least one allowed char, digits allowed), and
+        // an over-long key.
+        for key in [
+            "a; DROP TABLE x",
+            "a b",
+            "A_B",
+            "a-b",
+            "x'); SELECT 1 --",
+            "a\"b",
+            "a".repeat(65).as_str(),
+        ] {
+            let cfg = serde_json::json!({ "key": key });
+            assert!(
+                validate_sequence_key(Some(&cfg)).is_err(),
+                "{key:?} must be rejected"
+            );
+        }
+        // An explicitly empty key means the default counter, not an error.
+        let empty = serde_json::json!({ "key": "" });
+        assert_eq!(
+            validate_sequence_key(Some(&empty)).as_deref(),
+            Ok("default")
+        );
+    }
+
+    #[test]
+    fn logic_sequence_validation_covers_every_sequence_step() {
+        use crate::types::StepDef;
+        let ok = vec![
+            StepDef {
+                name: "s1".into(),
+                kind: "SequenceStep".into(),
+                config: Some(serde_json::json!({ "key": "invoice" })),
+                ..Default::default()
+            },
+            StepDef {
+                name: "s2".into(),
+                kind: "HTTPStep".into(),
+                config: Some(serde_json::json!({ "url": "x" })),
+                ..Default::default()
+            },
+        ];
+        assert!(validate_logic_sequences(&ok).is_ok());
+        let bad = vec![StepDef {
+            name: "s1".into(),
+            kind: "SequenceStep".into(),
+            config: Some(serde_json::json!({ "key": "a;b" })),
+            ..Default::default()
+        }];
+        assert!(validate_logic_sequences(&bad).is_err());
     }
 
     fn lazy_pool() -> sqlx::PgPool {
