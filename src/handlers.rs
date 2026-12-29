@@ -152,10 +152,19 @@ pub struct ListQuery {
 /// query parameter wins; otherwise the token's env claim; a user token
 /// without an env claim resolves to the system env (platform default -
 /// `create_workflow`'s existing behavior, now uniform across the surface).
-fn resolve_target_env(target_env_id: Option<&str>, a: &sentin8::auth::client::AuthContext) -> Uuid {
-    target_env_id
-        .and_then(|s| uuid::Uuid::parse_str(s).ok())
-        .unwrap_or_else(|| a.env_id())
+fn resolve_target_env(
+    target_env_id: Option<&str>,
+    a: &sentin8::auth::client::AuthContext,
+) -> Result<Uuid, (StatusCode, String)> {
+    let own = a.env_id();
+    let Some(raw) = target_env_id.filter(|s| !s.is_empty()) else {
+        return Ok(own);
+    };
+    let parsed = uuid::Uuid::parse_str(raw)
+        .map_err(|_| (StatusCode::BAD_REQUEST, "invalid target_env_id".to_string()))?;
+    // Cross-env authority (hardening §3.23.4): the shared rule.
+    a.authorize_target_env(parsed)?;
+    Ok(parsed)
 }
 
 /// `GET /v1/workflows`
@@ -187,7 +196,7 @@ pub async fn list_workflows(
     .await?;
     let records = store::list_workflows(
         &state.pool,
-        resolve_target_env(q.target_env_id.as_deref(), &a),
+        resolve_target_env(q.target_env_id.as_deref(), &a)?,
         q.domain.as_deref(),
         q.state.as_deref(),
         q.correlation_id.as_deref(),
@@ -228,7 +237,7 @@ pub async fn get_workflow(
         sentin8::shield::EvalTarget::new("sentin8:flow:read"),
     )
     .await?;
-    let env_id = resolve_target_env(q.target_env_id.as_deref(), &a);
+    let env_id = resolve_target_env(q.target_env_id.as_deref(), &a)?;
     let record = store::get_workflow(&state.pool, env_id, id)
         .await
         .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
@@ -266,7 +275,7 @@ pub async fn retry_workflow(
         sentin8::shield::EvalTarget::new("sentin8:flow:write"),
     )
     .await?;
-    let env_id = resolve_target_env(q.target_env_id.as_deref(), &a);
+    let env_id = resolve_target_env(q.target_env_id.as_deref(), &a)?;
     let record = store::get_workflow(&state.pool, env_id, id)
         .await
         .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
@@ -346,7 +355,7 @@ pub async fn repair_workflow(
         sentin8::shield::EvalTarget::new("sentin8:flow:write"),
     )
     .await?;
-    let env_id = resolve_target_env(q.target_env_id.as_deref(), &a);
+    let env_id = resolve_target_env(q.target_env_id.as_deref(), &a)?;
     let record = store::get_workflow(&state.pool, env_id, id)
         .await
         .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
@@ -409,7 +418,7 @@ pub async fn cancel_workflow(
         sentin8::shield::EvalTarget::new("sentin8:flow:write"),
     )
     .await?;
-    let env_id = resolve_target_env(q.target_env_id.as_deref(), &a);
+    let env_id = resolve_target_env(q.target_env_id.as_deref(), &a)?;
     let record = store::get_workflow(&state.pool, env_id, id)
         .await
         .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
@@ -491,7 +500,7 @@ pub async fn resume_workflow(
         sentin8::shield::EvalTarget::new("sentin8:flow:write"),
     )
     .await?;
-    let env_id = resolve_target_env(q.target_env_id.as_deref(), &a);
+    let env_id = resolve_target_env(q.target_env_id.as_deref(), &a)?;
     let record = store::get_workflow(&state.pool, env_id, id)
         .await
         .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
