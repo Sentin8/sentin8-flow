@@ -134,6 +134,18 @@ pub async fn execute_http(sc: &StepContext, config: Option<&serde_json::Value>) 
     // the step URL is tenant-authored; ride the egress guard
     // (https only, no redirects, bounded, interior addresses refused) while
     // keeping the correlation-id propagation the HTTP client provides.
+    // Validate the target eagerly: a literal interior address is refused
+    // before the connector (hardening §3.22.7).
+    if let Err(e) = sentin8::middleware::outbound_fetch::validate_target(&cfg.url) {
+        let ended = now_iso();
+        return StepOutcome::Proceed(StepResult::failure(
+            &sc.current_step,
+            "HTTPStep",
+            &started,
+            &ended,
+            &format!("egress guard: {e}"),
+        ));
+    }
     let client = match sentin8::middleware::outbound_fetch::guarded_client() {
         Ok(c) => sentin8::middleware::http_client::Sentin8HttpClient::from_client(c),
         Err(e) => {
@@ -227,6 +239,18 @@ pub async fn execute_http_async(
         ));
     };
     // the step URL is tenant-authored; ride the egress guard.
+    // Validate the target eagerly: a literal interior address is refused
+    // before the connector (hardening §3.22.7).
+    if let Err(e) = sentin8::middleware::outbound_fetch::validate_target(&cfg.url) {
+        let ended = now_iso();
+        return StepOutcome::Proceed(StepResult::failure(
+            &sc.current_step,
+            "HTTPAsyncStep",
+            &started,
+            &ended,
+            &format!("egress guard: {e}"),
+        ));
+    }
     let client = match sentin8::middleware::outbound_fetch::guarded_client() {
         Ok(c) => sentin8::middleware::http_client::Sentin8HttpClient::from_client(c),
         Err(e) => {
